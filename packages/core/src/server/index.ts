@@ -63,7 +63,10 @@ export type {
   IUserProvider,
 } from './auth';
 export type { HonoRequestLike, MastraAuthRequest } from './request-types';
-export { getRequestHeader, getWebRequest } from './request-types';
+export { getRequestHeader } from './request-types';
+// `authorizeUser` receives the auth package's request type. Re-export that helper so the
+// documented call type-checks. The bodies match; header lookup stays on the server helper. (#32512)
+export { getWebRequest } from '@internal/auth/types';
 export { CompositeAuth } from './composite-auth';
 export { MastraServerBase } from './base';
 export { SimpleAuth } from './simple-auth';

@@ -7,7 +7,7 @@ import type { IMastraAuthProvider, MastraAuthProvider } from './auth';
 import { CompositeAuth } from './composite-auth';
 import type { MastraAuthRequest } from './request-types';
 import { SimpleAuth } from './simple-auth';
-import { registerApiRoute } from './index';
+import { getWebRequest, registerApiRoute } from './index';
 import type { DescribeRouteOptions, Handler, Middleware, MiddlewareHandler } from './index';
 
 /**
@@ -194,6 +194,27 @@ describe('Auth request compatibility type tests', () => {
         },
       },
     });
+  });
+
+  // Technical: the public helper used a narrower MastraAuthRequest than
+  // SimpleAuth.authorizeUser, so this docs example failed with TS2345. (#32512)
+  it('accepts the request SimpleAuth authorizeUser receives (#32512)', () => {
+    type User = { id: string; role: 'admin' | 'user' };
+
+    new SimpleAuth<User>({
+      tokens: { 'sk-admin': { id: '1', role: 'admin' } },
+      authorizeUser: (user, request) => {
+        const webRequest = getWebRequest(request);
+        expectTypeOf(webRequest).toEqualTypeOf<Request | undefined>();
+        return !!webRequest && user.role === 'admin';
+      },
+    });
+  });
+
+  it('still accepts the exported MastraAuthRequest (#32512)', () => {
+    const read = (request: MastraAuthRequest) => getWebRequest(request);
+    expectTypeOf(read).parameters.toEqualTypeOf<[MastraAuthRequest]>();
+    expectTypeOf(read).returns.toEqualTypeOf<Request | undefined>();
   });
 });
 

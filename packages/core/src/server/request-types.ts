@@ -21,11 +21,3 @@ export function getRequestHeader(request: MastraAuthRequest, name: string): stri
 
   return request.raw?.headers.get(name) ?? request.headers?.get(name) ?? request.header(name) ?? null;
 }
-
-export function getWebRequest(request: MastraAuthRequest): Request | undefined {
-  if (request instanceof Request) {
-    return request;
-  }
-
-  return request.raw instanceof Request ? request.raw : undefined;
-}
