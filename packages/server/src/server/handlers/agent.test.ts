@@ -3,6 +3,8 @@ import { openai as openaiV5 } from '@ai-sdk/openai-v5';
 import type { AgentConfig } from '@mastra/core/agent';
 import { Agent } from '@mastra/core/agent';
 import { RequestContext } from '@mastra/core/di';
+import type { MastraModelGatewayInterface } from '@mastra/core/llm';
+import { ModelRouterLanguageModel } from '@mastra/core/llm';
 import { Mastra } from '@mastra/core/mastra';
 import { UnicodeNormalizer, TokenLimiterProcessor } from '@mastra/core/processors';
 import type { MastraStorage } from '@mastra/core/storage';
@@ -1273,6 +1275,128 @@ describe('Agent Handlers', () => {
       expect(dynamic.modelListEditable).toBe(false);
       expect(fixed.modelList?.map(m => m.model.modelId)).toEqual(['gpt-4o-mini', 'gpt-4o']);
       expect(fixed.modelListEditable).toBe(true);
+    });
+
+    // Technical: model-list serializers copied provider/modelId and dropped gatewayId, so
+    // example-gateway/example-provider/example-model was stored and returned as
+    // example-provider/example-model and reloaded through models.dev. (#32210)
+    function createCustomGatewayModelList() {
+      const exampleGateway: MastraModelGatewayInterface = {
+        id: 'example-gateway',
+        name: 'Example gateway',
+        fetchProviders: async () => ({}),
+        buildUrl: () => {
+          throw new Error('model list serialization does not call the gateway');
+        },
+        getApiKey: async () => {
+          throw new Error('model list serialization does not use credentials');
+        },
+        resolveLanguageModel: () => {
+          throw new Error('model list serialization does not resolve a language model');
+        },
+      };
+      const agent = new Agent({
+        id: 'gateway-repro',
+        name: 'Gateway reproduction',
+        instructions: 'Unused; this test never calls a model.',
+        editor: { model: true },
+        model: [
+          { id: 'primary', model: 'example-gateway/example-provider/example-model', maxRetries: 1 },
+          { id: 'direct', model: 'openai/gpt-4o' },
+          { id: 'sdk', model: openaiV5('gpt-4o-mini') },
+        ],
+      });
+      const mastra = new Mastra({
+        logger: false,
+        gateways: { 'example-gateway': exampleGateway },
+        agents: { 'gateway-repro': agent },
+      });
+      return { agent, mastra, context: { ...createTestServerContext({ mastra }), requestContext } };
+    }
+
+    it('returns a custom gateway id from agent detail and list (#32210)', async () => {
+      const { context } = createCustomGatewayModelList();
+      const detail = await GET_AGENT_BY_ID_ROUTE.handler({ ...context, agentId: 'gateway-repro' });
+      const listed = await LIST_AGENTS_ROUTE.handler(context);
+      const expectedModels = [
+        {
+          provider: 'example-gateway',
+          modelId: 'example-provider/example-model',
+          modelVersion: 'v2',
+        },
+        { provider: 'openai', modelId: 'gpt-4o', modelVersion: 'v2' },
+        { provider: 'openai.responses', modelId: 'gpt-4o-mini', modelVersion: 'v2' },
+      ];
+
+      expect(detail.modelList?.map(entry => entry.model)).toEqual(expectedModels);
+      expect(listed['gateway-repro']?.modelList?.map(entry => entry.model)).toEqual(expectedModels);
+      expect(detail.modelList?.map(entry => entry.maxRetries)).toEqual([1, 0, 0]);
+    });
+
+    it('keeps a custom gateway id when Studio saves and reorders a static model list (#32210)', async () => {
+      const { agent, mastra, context } = createCustomGatewayModelList();
+      const create = vi.fn().mockResolvedValue(agent);
+      vi.spyOn(mastra, 'getEditor').mockReturnValue({
+        agent: {
+          applyStoredOverrides: vi.fn().mockResolvedValue(agent),
+          create,
+        },
+      } as never);
+      vi.spyOn(mastra, 'getStorage').mockReturnValue({
+        getStore: vi.fn().mockResolvedValue({ getById: vi.fn().mockResolvedValue(null) }),
+      } as never);
+
+      await UPDATE_AGENT_MODEL_IN_MODEL_LIST_ROUTE.handler({
+        ...context,
+        agentId: 'gateway-repro',
+        modelConfigId: 'primary',
+        model: { provider: 'example-gateway', modelId: 'example-provider/example-model' },
+        maxRetries: 2,
+      });
+
+      const storedList = create.mock.calls[0]?.[0].modelList as Array<{
+        id: string;
+        provider: string;
+        modelId: string;
+        enabled: boolean;
+        maxRetries: number;
+      }>;
+      expect(storedList).toEqual([
+        {
+          id: 'primary',
+          provider: 'example-gateway',
+          modelId: 'example-provider/example-model',
+          enabled: true,
+          maxRetries: 2,
+        },
+        { id: 'direct', provider: 'openai', modelId: 'gpt-4o', enabled: true, maxRetries: 0 },
+        { id: 'sdk', provider: 'openai.responses', modelId: 'gpt-4o-mini', enabled: true, maxRetries: 0 },
+      ]);
+
+      // The editor reloads a stored entry as `${provider}/${modelId}`.
+      const gateways = Object.values(mastra.listGateways() ?? {});
+      const reloaded = new ModelRouterLanguageModel(`${storedList[0]!.provider}/${storedList[0]!.modelId}`, gateways);
+      expect(reloaded.gatewayId).toBe('example-gateway');
+      expect(reloaded.provider).toBe('example-provider');
+      expect(reloaded.modelId).toBe('example-model');
+
+      const direct = new ModelRouterLanguageModel(`${storedList[1]!.provider}/${storedList[1]!.modelId}`, gateways);
+      expect(direct.gatewayId).toBe('models.dev');
+      expect(direct.provider).toBe('openai');
+      expect(direct.modelId).toBe('gpt-4o');
+
+      await REORDER_AGENT_MODEL_LIST_ROUTE.handler({
+        ...context,
+        agentId: 'gateway-repro',
+        reorderedModelIds: ['sdk', 'primary', 'direct'],
+      });
+
+      const reorderedList = create.mock.calls[1]?.[0].modelList as Array<{ provider: string; modelId: string }>;
+      expect(reorderedList.map(entry => `${entry.provider}/${entry.modelId}`)).toEqual([
+        'openai.responses/gpt-4o-mini',
+        'example-gateway/example-provider/example-model',
+        'openai/gpt-4o',
+      ]);
     });
 
     it('should return 404 for an unknown model config id', async () => {

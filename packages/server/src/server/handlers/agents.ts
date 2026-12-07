@@ -169,13 +169,29 @@ function getIsStudioFromContext(requestContext: RequestContext): boolean {
   return requestContext.get(MASTRA_IS_STUDIO_KEY) === true;
 }
 
+/**
+ * Model-list entries use the same gateway-qualified reference as {@link getAgentModelRef}.
+ * A custom gateway is `provider: <gatewayId>` and `modelId: <provider>/<model>`, so Studio can
+ * rebuild `<gateway>/<provider>/<model>`. `models.dev` and direct provider models stay unqualified.
+ * (#32210)
+ */
+function toPublicModelRef(model: { provider: string; modelId: string }): { provider: string; modelId: string } {
+  if (
+    model instanceof ModelRouterLanguageModel &&
+    model.gatewayId !== 'models.dev' &&
+    model.gatewayId !== model.provider
+  ) {
+    return { provider: model.gatewayId, modelId: `${model.provider}/${model.modelId}` };
+  }
+  return { provider: model.provider, modelId: model.modelId };
+}
+
 function toStoredModelList(
   modelList: NonNullable<Awaited<ReturnType<Agent['getModelList']>>>,
 ): StorageModelListEntry[] {
   return modelList.map(model => ({
     id: model.id,
-    provider: model.model.provider,
-    modelId: model.model.modelId,
+    ...toPublicModelRef(model.model),
     enabled: model.enabled,
     maxRetries: model.maxRetries,
   }));
@@ -783,12 +799,11 @@ function getAgentModelRef(agentModel: Agent['model'], llm: Awaited<ReturnType<Ag
     return { provider: provider ?? llm?.getProvider(), modelId };
   }
   const model = llm?.getModel();
-  if (
-    model instanceof ModelRouterLanguageModel &&
-    model.gatewayId !== 'models.dev' &&
-    model.gatewayId !== model.provider
-  ) {
-    return { provider: model.gatewayId, modelId: `${model.provider}/${model.modelId}` };
+  if (model instanceof ModelRouterLanguageModel) {
+    const qualified = toPublicModelRef(model);
+    if (qualified.provider !== model.provider || qualified.modelId !== model.modelId) {
+      return qualified;
+    }
   }
   return { provider: llm?.getProvider(), modelId: llm?.getModelId() };
 }
@@ -1187,8 +1202,7 @@ async function formatAgentList({
   const modelList = models?.map(md => ({
     ...md,
     model: {
-      modelId: md.model.modelId,
-      provider: md.model.provider,
+      ...toPublicModelRef(md.model),
       modelVersion: md.model.specificationVersion,
     },
   }));
@@ -1558,8 +1572,7 @@ async function formatAgent({
   const modelList = models?.map(md => ({
     ...md,
     model: {
-      modelId: md.model.modelId,
-      provider: md.model.provider,
+      ...toPublicModelRef(md.model),
       modelVersion: md.model.specificationVersion,
     },
   }));
